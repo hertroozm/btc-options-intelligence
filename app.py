@@ -1,0 +1,279 @@
+
+import time
+import re
+from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+import plotly.express as px
+
+API = "https://www.deribit.com/api/v2"
+
+st.set_page_config(page_title="BTC Options Intelligence", page_icon="₿", layout="wide")
+
+@st.cache_data(ttl=60, show_spinner=False)
+def api_get(method, params):
+    url = f"{API}/{method}"
+    last_error = None
+    for attempt in range(5):
+        try:
+            r = requests.get(url, params=params, timeout=20,
+                             headers={"User-Agent": "BTC-Options-Intelligence/1.0"})
+            if r.status_code == 429:
+                time.sleep(min(2 ** attempt, 15))
+                continue
+            r.raise_for_status()
+            data = r.json()
+            if data.get("error"):
+                raise RuntimeError(str(data["error"]))
+            return data["result"]
+        except Exception as e:
+            last_error = e
+            time.sleep(min(1.2 * (attempt + 1), 8))
+    raise RuntimeError(f"Deribit API request failed ({method}): {last_error}")
+
+def fetch_ticker(name):
+    result = api_get("public/ticker", {"instrument_name": name})
+    greeks = result.get("greeks") or {}
+    return {
+        "instrument_name": name,
+        "delta": greeks.get("delta"),
+        "gamma": greeks.get("gamma"),
+        "vega": greeks.get("vega"),
+        "theta": greeks.get("theta"),
+        "oi_ticker": result.get("open_interest"),
+        "underlying": result.get("underlying_price"),
+        "mark_iv_ticker": result.get("mark_iv"),
+        "timestamp": result.get("timestamp"),
+    }
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_market(max_contracts, expiry_days, band_pct):
+    instruments = api_get("public/get_instruments",
+                           {"currency": "BTC", "kind": "option", "expired": False})
+    summaries = api_get("public/get_book_summary_by_currency",
+                        {"currency": "BTC", "kind": "option"})
+    inst = pd.DataFrame(instruments)
+    summ = pd.DataFrame(summaries)
+    if inst.empty or summ.empty:
+        raise RuntimeError("Deribit returned an empty instrument or summary dataset.")
+
+    inst = inst[inst["is_active"] == True].copy()
+    cols = [c for c in ["instrument_name", "open_interest", "mark_iv",
+                         "underlying_price", "volume", "volume_usd",
+                         "bid_price", "ask_price"] if c in summ.columns]
+    df = inst.merge(summ[cols], on="instrument_name", how="inner",
+                    suffixes=("", "_summary"))
+    now_ms = int(time.time() * 1000)
+    df["days_to_expiry"] = (pd.to_numeric(df["expiration_timestamp"]) - now_ms) / 86400000
+    df["strike"] = pd.to_numeric(df["strike"], errors="coerce")
+    df["oi_summary"] = pd.to_numeric(df["open_interest"], errors="coerce")
+    spot = pd.to_numeric(df["underlying_price"], errors="coerce").median()
+    if not np.isfinite(spot):
+        raise RuntimeError("Could not determine BTC reference price.")
+
+    band = band_pct / 100
+    chosen = df[
+        (df["days_to_expiry"] > 0) &
+        (df["days_to_expiry"] <= expiry_days) &
+        (df["strike"] >= spot * (1-band)) &
+        (df["strike"] <= spot * (1+band))
+    ].copy()
+
+    # Prioritize contracts near spot, nearer expiries, and with positive OI.
+    chosen["priority"] = (
+        np.log1p(chosen["oi_summary"].clip(lower=0)) * 0.25
+        - np.abs(chosen["strike"] / spot - 1) * 8
+        - chosen["days_to_expiry"] / max(expiry_days, 1)
+    )
+    chosen = chosen.sort_values("priority", ascending=False).head(max_contracts)
+    names = chosen["instrument_name"].tolist()
+
+    rows, errors = [], []
+    # Keep concurrency deliberately low to reduce 429 risk.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {pool.submit(fetch_ticker, n): n for n in names}
+        for future in as_completed(futures):
+            name = futures[future]
+            try:
+                rows.append(future.result())
+            except Exception as e:
+                errors.append({"instrument_name": name, "error": str(e)})
+
+    tickers = pd.DataFrame(rows)
+    if tickers.empty:
+        raise RuntimeError("No ticker records were retrieved.")
+    out = chosen.merge(tickers, on="instrument_name", how="inner")
+    out["oi"] = pd.to_numeric(out["oi_ticker"], errors="coerce")
+    # Summary OI is a fallback only if ticker OI is missing, not if it is zero.
+    out["oi"] = out["oi"].where(out["oi"].notna(),
+                                pd.to_numeric(out["oi_summary"], errors="coerce"))
+    out["spot"] = pd.to_numeric(out["underlying"], errors="coerce")
+    out["spot"] = out["spot"].fillna(spot)
+    out["gamma"] = pd.to_numeric(out["gamma"], errors="coerce")
+    out["delta"] = pd.to_numeric(out["delta"], errors="coerce")
+    out["iv"] = pd.to_numeric(out["mark_iv_ticker"], errors="coerce")
+    out["iv"] = out["iv"].fillna(pd.to_numeric(out["mark_iv"], errors="coerce"))
+    out["option_type"] = out["instrument_name"].str[-1]
+    out["expiry"] = out["instrument_name"].str.extract(r"BTC-(\d{1,2}[A-Z]{3}\d{2})-")
+    out["gex_1pct"] = out["gamma"] * out["oi"] * (out["spot"] ** 2) * 0.01
+    out["timestamp_utc"] = pd.to_datetime(out["timestamp"], unit="ms", utc=True)
+    valid = out[(out["oi"] > 0) & out["gamma"].notna() &
+                out["spot"].notna() & (out["gex_1pct"] >= 0)].copy()
+    return out, valid, spot, pd.DataFrame(errors), len(inst), len(summ)
+
+st.title("₿ BTC Options Intelligence")
+st.caption("Deribit public options data · Snapshot analytics · 24–72h research dashboard")
+
+with st.sidebar:
+    st.header("Analysis settings")
+    max_contracts = st.slider("Maximum contracts for Greeks", 50, 500, 260, 10)
+    expiry_days = st.slider("Maximum days to expiry", 3, 45, 14)
+    band_pct = st.slider("Strike band around spot (%)", 10, 50, 30, 5)
+    st.caption("Data refresh cache: 60 seconds")
+    run = st.button("🔄 Fetch data & analyse", type="primary", use_container_width=True)
+    st.divider()
+    st.caption("No API key required. Public Deribit endpoints are used.")
+
+if "analysis" not in st.session_state:
+    st.session_state.analysis = None
+
+if run:
+    st.cache_data.clear()
+    with st.spinner("Fetching Deribit instruments, market summaries and option Greeks..."):
+        try:
+            st.session_state.analysis = load_market(max_contracts, expiry_days, band_pct)
+        except Exception as e:
+            st.error(str(e))
+
+if st.session_state.analysis is None:
+    st.info("برای شروع، تنظیمات را در ستون کناری انتخاب کنید و روی «Fetch data & analyse» بزنید.")
+    st.markdown("""
+    **این نسخه چه چیزی نشان می‌دهد؟**
+    - Open Interest و نسبت Put/Call
+    - Gross Gamma Exposure و تمرکز Strikeها
+    - توزیع GEX بر اساس سررسید
+    - Implied Volatility و مقایسه Call/Put
+    - کیفیت و پوشش داده‌ها
+
+    توجه: احتمال‌های صعود/نزول/خنثی تا زمان ساخت دیتاست تاریخی و اعتبارسنجی خارج از نمونه نمایش داده نمی‌شوند.
+    """)
+    st.stop()
+
+raw, valid, spot, errors, n_inst, n_summ = st.session_state.analysis
+if valid.empty:
+    st.error("No valid contracts with positive OI and Gamma in this snapshot.")
+    st.stop()
+
+call_oi = raw.loc[raw.option_type == "C", "oi"].sum()
+put_oi = raw.loc[raw.option_type == "P", "oi"].sum()
+pc = put_oi / call_oi if call_oi else np.nan
+gross_gex = valid["gex_1pct"].sum()
+coverage = len(raw) / max(len(raw) + len(errors), 1) * 100
+snapshot_start = valid["timestamp_utc"].min()
+snapshot_end = valid["timestamp_utc"].max()
+
+c1,c2,c3,c4 = st.columns(4)
+c1.metric("BTC reference", f"${spot:,.0f}")
+c2.metric("Gross GEX", f"{gross_gex/1e6:,.2f}M")
+c3.metric("Put / Call OI", f"{pc:.3f}" if np.isfinite(pc) else "N/A")
+c4.metric("Ticker coverage", f"{coverage:.1f}%")
+
+st.caption(f"Snapshot UTC: {snapshot_start:%Y-%m-%d %H:%M:%S} → {snapshot_end:%H:%M:%S} · "
+           f"Valid GEX contracts: {len(valid)} · Selected: {len(raw)} · "
+           f"Active instruments: {n_inst}")
+
+gex_strike = valid.pivot_table(index="strike", columns="option_type",
+                               values="gex_1pct", aggfunc="sum", fill_value=0)
+for col in ["C","P"]:
+    if col not in gex_strike.columns:
+        gex_strike[col] = 0.0
+gex_strike["total"] = gex_strike["C"] + gex_strike["P"]
+top_strikes = gex_strike.sort_values("total", ascending=False).head(20).sort_index()
+
+gex_expiry = valid.groupby("expiry")["gex_1pct"].sum().sort_values(ascending=False)
+gex_expiry_share = (gex_expiry / gex_expiry.sum() * 100).rename("Share (%)")
+
+oi_strike = raw.pivot_table(index="strike", columns="option_type",
+                            values="oi", aggfunc="sum", fill_value=0)
+for col in ["C","P"]:
+    if col not in oi_strike.columns:
+        oi_strike[col] = 0.0
+oi_strike["Total"] = oi_strike["C"] + oi_strike["P"]
+
+tab1,tab2,tab3,tab4 = st.tabs(["Gamma exposure", "Open interest", "Volatility", "Data quality"])
+
+with tab1:
+    st.subheader("Gross GEX by strike and option type")
+    fig = px.bar(top_strikes.reset_index(), x="strike", y=["C","P"],
+                 barmode="stack", labels={"value":"Gross GEX (calculated units)",
+                 "strike":"Strike (USD)", "variable":"Option type"})
+    st.plotly_chart(fig, use_container_width=True)
+    st.subheader("Top GEX concentrations")
+    top = valid.groupby(["strike","option_type"])["gex_1pct"].sum().unstack(fill_value=0)
+    top["Total"] = top.sum(axis=1)
+    st.dataframe(top.sort_values("Total", ascending=False).head(20).round(2),
+                 use_container_width=True)
+    st.subheader("Gross GEX by expiry")
+    st.plotly_chart(px.bar(gex_expiry_share.reset_index(), x="expiry", y="Share (%)"),
+                    use_container_width=True)
+    st.dataframe(gex_expiry_share.to_frame().round(2), use_container_width=True)
+
+with tab2:
+    st.subheader("Open interest by strike")
+    st.plotly_chart(px.bar(oi_strike.reset_index(), x="strike", y=["C","P"],
+                           barmode="stack", labels={"value":"Open interest",
+                           "strike":"Strike (USD)", "variable":"Option type"}),
+                    use_container_width=True)
+    st.metric("Call OI", f"{call_oi:,.2f}")
+    st.metric("Put OI", f"{put_oi:,.2f}")
+    st.dataframe(oi_strike.sort_values("Total", ascending=False).head(25).round(2),
+                 use_container_width=True)
+
+with tab3:
+    st.subheader("Implied volatility")
+    iv = raw.dropna(subset=["iv"]).copy()
+    if not iv.empty:
+        iv_summary = iv.groupby("option_type")["iv"].agg(["count","median","mean"])
+        st.dataframe(iv_summary.round(2), use_container_width=True)
+        fig_iv = px.scatter(iv, x="strike", y="iv", color="option_type",
+                            hover_data=["instrument_name","expiry"],
+                            labels={"iv":"Mark IV (%)","strike":"Strike (USD)"})
+        st.plotly_chart(fig_iv, use_container_width=True)
+        st.caption("Deribit mark_iv is expressed in percentage points (e.g. 70 means 70% IV).")
+    else:
+        st.warning("No valid IV records in this snapshot.")
+
+with tab4:
+    st.subheader("Snapshot quality")
+    quality = pd.DataFrame({
+        "Metric":["Active instruments","Market summary records","Ticker records",
+                  "Ticker errors","Contracts with positive OI and Gamma",
+                  "Ticker coverage","Snapshot start UTC","Snapshot end UTC"],
+        "Value":[n_inst,n_summ,len(raw),len(errors),len(valid),f"{coverage:.1f}%",
+                 str(snapshot_start),str(snapshot_end)]
+    })
+    st.dataframe(quality, use_container_width=True, hide_index=True)
+    if not errors.empty:
+        st.warning("Some ticker requests failed.")
+        st.dataframe(errors.head(50), use_container_width=True, hide_index=True)
+    st.subheader("Export")
+    st.download_button("Download analysed contracts (CSV)",
+                       raw.to_csv(index=False).encode("utf-8"),
+                       file_name="btc_options_snapshot.csv", mime="text/csv")
+    st.download_button("Download valid GEX contracts (CSV)",
+                       valid.to_csv(index=False).encode("utf-8"),
+                       file_name="btc_options_gex.csv", mime="text/csv")
+
+st.divider()
+st.subheader("Interpretation guardrails")
+st.warning("""
+Gross GEX is a magnitude estimate based on Gamma × OI × Spot² × 1%.
+It does not identify whether dealers are net long or short gamma. Put/Call OI
+does not independently establish market direction. This dashboard analyses a
+selected contract subset; it is not necessarily the full options chain.
+No calibrated bullish/bearish/neutral probabilities are produced in this version.
+""")
