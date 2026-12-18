@@ -129,7 +129,6 @@ def load_market(max_contracts, expiry_days, band_pct):
     out["timestamp_utc"] = pd.to_datetime(out["timestamp"], unit="ms", utc=True)
     valid = out[
         (out["oi"] > 0) & out["gamma"].notna() & out["spot"].notna() &
-        out["contract_size"].notna() & (out["contract_size"] > 0) &
         out["gex_1pct_usd"].notna() & (out["gex_1pct_usd"] >= 0)
     ].copy()
     return out, valid, spot, pd.DataFrame(errors), len(names), len(tickers), len(inst), len(summ)
@@ -262,7 +261,7 @@ with tab4:
     quality = pd.DataFrame({
         "Metric":["Active instruments","Market summary records","Selected contracts",
                   "Successful ticker records","Ticker errors","Ticker coverage",
-                  "Contracts with positive OI, Gamma and contract size",
+                  "Contracts with positive OI and valid Gamma/GEX",
                   "Contracts missing contract size","Open-interest data delay","Snapshot start UTC","Snapshot end UTC"],
         "Value":[n_inst,n_summ,n_selected,n_ticker_success,len(errors),f"{coverage:.1f}%",
                  len(valid),int(raw["contract_size"].isna().sum()),"Approximately 8 hours",
