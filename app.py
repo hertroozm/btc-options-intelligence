@@ -18,7 +18,8 @@ st.set_page_config(page_title="BTC Options Intelligence", page_icon="₿", layou
 def api_get(method, params):
     url = f"{API}/{method}"
     last_error = None
-    for attempt in range(5):
+    attempts = 5
+    for attempt in range(attempts):
         try:
             r = requests.get(url, params=params, timeout=20,
                              headers={"User-Agent": "BTC-Options-Intelligence/1.0"})
@@ -29,17 +30,40 @@ def api_get(method, params):
             r.raise_for_status()
             data = r.json()
             if data.get("error"):
-                raise RuntimeError(str(data["error"]))
+                raise RuntimeError(f"Deribit JSON-RPC error: {data['error']}")
             return data["result"]
         except Exception as e:
             last_error = e
-            time.sleep(min(1.2 * (attempt + 1), 8))
-    raise RuntimeError(f"Deribit API request failed ({method}): {last_error}")
+            if attempt < attempts - 1:
+                time.sleep(min(1.2 * (attempt + 1), 8))
+
+    error_type = type(last_error).__name__ if last_error is not None else "UnknownError"
+    response = getattr(last_error, "response", None)
+    status = getattr(response, "status_code", None)
+    response_text = ""
+    if response is not None:
+        try:
+            response_text = (response.text or "")[:500].replace("\\n", " ").replace("\\r", " ")
+        except Exception:
+            response_text = "[response body unavailable]"
+    detail = str(last_error) if last_error is not None else "No exception object was captured"
+    raise RuntimeError(
+        f"Deribit API request failed ({method}); attempts={attempts}; "
+        f"error_type={error_type}; http_status={status}; "
+        f"message={detail}; response_body={response_text or '[empty or unavailable]'}"
+    )
 
 def classify_ticker_error(error):
-    """Return a stable category and HTTP status for a failed ticker request."""
+    """Return a stable category, HTTP status, and exception type."""
     response = getattr(error, "response", None)
     status = getattr(response, "status_code", None)
+    message = str(error)
+    status_match = re.search(r"http_status=(\\d+)", message)
+    if status is None and status_match:
+        status = int(status_match.group(1))
+
+    type_match = re.search(r"error_type=([^;]+)", message)
+    error_type = type_match.group(1) if type_match else type(error).__name__
 
     if status == 403:
         category = "HTTP 403 - Forbidden"
@@ -47,18 +71,20 @@ def classify_ticker_error(error):
         category = "HTTP 429 - Rate limited"
     elif status is not None:
         category = f"HTTP {status} - API response"
-    elif isinstance(error, requests.exceptions.Timeout):
+    elif "Timeout" in error_type or "timed out" in message.lower():
         category = "Network - Timeout"
-    elif isinstance(error, requests.exceptions.ConnectionError):
+    elif "Connection" in error_type:
         category = "Network - Connection error"
-    elif isinstance(error, requests.exceptions.RequestException):
+    elif "Request" in error_type:
         category = "Network - Request error"
-    elif isinstance(error, RuntimeError):
+    elif "JSONDecode" in error_type:
+        category = "API response - Invalid JSON"
+    elif "RuntimeError" in error_type:
         category = "Deribit API - Application error"
     else:
         category = "Other - Unexpected error"
 
-    return category, status
+    return category, status, error_type
 
 
 def fetch_ticker(name):
@@ -127,10 +153,11 @@ def load_market(max_contracts, expiry_days, band_pct):
             try:
                 rows.append(future.result())
             except Exception as e:
-                error_category, http_status = classify_ticker_error(e)
+                error_category, http_status, error_type = classify_ticker_error(e)
                 errors.append({
                     "instrument_name": name,
                     "error_category": error_category,
+                    "error_type": error_type,
                     "http_status": http_status,
                     "error": str(e)
                 })
