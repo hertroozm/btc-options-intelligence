@@ -119,11 +119,20 @@ def load_market(max_contracts, expiry_days, band_pct):
     out["iv"] = out["iv"].fillna(pd.to_numeric(out["mark_iv"], errors="coerce"))
     out["option_type"] = out["instrument_name"].str[-1]
     out["expiry"] = out["instrument_name"].str.extract(r"BTC-(\d{1,2}[A-Z]{3}\d{2})-")
-    out["gex_1pct"] = out["gamma"] * out["oi"] * (out["spot"] ** 2) * 0.01
+    # Deribit BTC inverse options have a contract_size of 1 BTC.
+    # Keep the multiplier explicit in the exposure calculation.
+    out["contract_size"] = pd.to_numeric(out["contract_size"], errors="coerce")
+    out["gex_1pct_usd"] = (
+        out["gamma"] * out["oi"] * out["contract_size"] *
+        (out["spot"] ** 2) * 0.01
+    )
     out["timestamp_utc"] = pd.to_datetime(out["timestamp"], unit="ms", utc=True)
-    valid = out[(out["oi"] > 0) & out["gamma"].notna() &
-                out["spot"].notna() & (out["gex_1pct"] >= 0)].copy()
-    return out, valid, spot, pd.DataFrame(errors), len(inst), len(summ)
+    valid = out[
+        (out["oi"] > 0) & out["gamma"].notna() & out["spot"].notna() &
+        out["contract_size"].notna() & (out["contract_size"] > 0) &
+        out["gex_1pct_usd"].notna() & (out["gex_1pct_usd"] >= 0)
+    ].copy()
+    return out, valid, spot, pd.DataFrame(errors), len(names), len(tickers), len(inst), len(summ)
 
 st.title("₿ BTC Options Intelligence")
 st.caption("Deribit public options data · Snapshot analytics · 24–72h research dashboard")
@@ -163,7 +172,7 @@ if st.session_state.analysis is None:
     """)
     st.stop()
 
-raw, valid, spot, errors, n_inst, n_summ = st.session_state.analysis
+raw, valid, spot, errors, n_selected, n_ticker_success, n_inst, n_summ = st.session_state.analysis
 if valid.empty:
     st.error("No valid contracts with positive OI and Gamma in this snapshot.")
     st.stop()
@@ -171,8 +180,8 @@ if valid.empty:
 call_oi = raw.loc[raw.option_type == "C", "oi"].sum()
 put_oi = raw.loc[raw.option_type == "P", "oi"].sum()
 pc = put_oi / call_oi if call_oi else np.nan
-gross_gex = valid["gex_1pct"].sum()
-coverage = len(raw) / max(len(raw) + len(errors), 1) * 100
+gross_gex = valid["gex_1pct_usd"].sum()
+coverage = n_ticker_success / max(n_selected, 1) * 100
 snapshot_start = valid["timestamp_utc"].min()
 snapshot_end = valid["timestamp_utc"].max()
 
@@ -183,18 +192,18 @@ c3.metric("Put / Call OI", f"{pc:.3f}" if np.isfinite(pc) else "N/A")
 c4.metric("Ticker coverage", f"{coverage:.1f}%")
 
 st.caption(f"Snapshot UTC: {snapshot_start:%Y-%m-%d %H:%M:%S} → {snapshot_end:%H:%M:%S} · "
-           f"Valid GEX contracts: {len(valid)} · Selected: {len(raw)} · "
-           f"Active instruments: {n_inst}")
+           f"Selected: {n_selected} · Successful tickers: {n_ticker_success} · "
+           f"Valid GEX contracts: {len(valid)} · Active instruments: {n_inst}")
 
 gex_strike = valid.pivot_table(index="strike", columns="option_type",
-                               values="gex_1pct", aggfunc="sum", fill_value=0)
+                               values="gex_1pct_usd", aggfunc="sum", fill_value=0)
 for col in ["C","P"]:
     if col not in gex_strike.columns:
         gex_strike[col] = 0.0
 gex_strike["total"] = gex_strike["C"] + gex_strike["P"]
 top_strikes = gex_strike.sort_values("total", ascending=False).head(20).sort_index()
 
-gex_expiry = valid.groupby("expiry")["gex_1pct"].sum().sort_values(ascending=False)
+gex_expiry = valid.groupby("expiry")["gex_1pct_usd"].sum().sort_values(ascending=False)
 gex_expiry_share = (gex_expiry / gex_expiry.sum() * 100).rename("Share (%)")
 
 oi_strike = raw.pivot_table(index="strike", columns="option_type",
@@ -209,11 +218,11 @@ tab1,tab2,tab3,tab4 = st.tabs(["Gamma exposure", "Open interest", "Volatility", 
 with tab1:
     st.subheader("Gross GEX by strike and option type")
     fig = px.bar(top_strikes.reset_index(), x="strike", y=["C","P"],
-                 barmode="stack", labels={"value":"Gross GEX (calculated units)",
+                 barmode="stack", labels={"value":"Gross GEX (USD per 1% move; estimate)",
                  "strike":"Strike (USD)", "variable":"Option type"})
     st.plotly_chart(fig, use_container_width=True)
     st.subheader("Top GEX concentrations")
-    top = valid.groupby(["strike","option_type"])["gex_1pct"].sum().unstack(fill_value=0)
+    top = valid.groupby(["strike","option_type"])["gex_1pct_usd"].sum().unstack(fill_value=0)
     top["Total"] = top.sum(axis=1)
     st.dataframe(top.sort_values("Total", ascending=False).head(20).round(2),
                  use_container_width=True)
@@ -250,10 +259,12 @@ with tab3:
 with tab4:
     st.subheader("Snapshot quality")
     quality = pd.DataFrame({
-        "Metric":["Active instruments","Market summary records","Ticker records",
-                  "Ticker errors","Contracts with positive OI and Gamma",
-                  "Ticker coverage","Snapshot start UTC","Snapshot end UTC"],
-        "Value":[n_inst,n_summ,len(raw),len(errors),len(valid),f"{coverage:.1f}%",
+        "Metric":["Active instruments","Market summary records","Selected contracts",
+                  "Successful ticker records","Ticker errors","Ticker coverage",
+                  "Contracts with positive OI, Gamma and contract size",
+                  "Contracts missing contract size","Snapshot start UTC","Snapshot end UTC"],
+        "Value":[n_inst,n_summ,n_selected,n_ticker_success,len(errors),f"{coverage:.1f}%",
+                 len(valid),int(raw["contract_size"].isna().sum()),
                  str(snapshot_start),str(snapshot_end)]
     })
     st.dataframe(quality, use_container_width=True, hide_index=True)
@@ -271,8 +282,10 @@ with tab4:
 st.divider()
 st.subheader("Interpretation guardrails")
 st.warning("""
-Gross GEX is a magnitude estimate based on Gamma × OI × Spot² × 1%.
-It does not identify whether dealers are net long or short gamma. Put/Call OI
+Gross GEX is an estimate based on Gamma × OI × contract_size × Spot² × 1%.
+For Deribit BTC inverse options, contract_size is 1 BTC. The displayed
+estimate is USD exposure for a 1% underlying move. It does not identify
+whether dealers are net long or short gamma. Put/Call OI
 does not independently establish market direction. This dashboard analyses a
 selected contract subset; it is not necessarily the full options chain.
 No calibrated bullish/bearish/neutral probabilities are produced in this version.
