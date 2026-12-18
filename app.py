@@ -18,24 +18,42 @@ st.set_page_config(page_title="BTC Options Intelligence", page_icon="₿", layou
 def api_get(method, params):
     url = f"{API}/{method}"
     last_error = None
-    attempts = 5
-    for attempt in range(attempts):
+    max_attempts = 5
+    attempts_used = 0
+    for attempt in range(max_attempts):
+        attempts_used = attempt + 1
         try:
             r = requests.get(url, params=params, timeout=20,
                              headers={"User-Agent": "BTC-Options-Intelligence/1.0"})
+            if r.status_code == 403:
+                last_error = requests.HTTPError("HTTP 403 Forbidden", response=r)
+                break  # Access-denied responses are not transient; do not retry.
             if r.status_code == 429:
                 last_error = requests.HTTPError("HTTP 429 Too Many Requests", response=r)
-                time.sleep(min(2 ** attempt, 15))
-                continue
+                if attempt < max_attempts - 1:
+                    time.sleep(min(2 ** (attempt + 1), 20))
+                    continue
+                break
             r.raise_for_status()
             data = r.json()
             if data.get("error"):
                 raise RuntimeError(f"Deribit JSON-RPC error: {data['error']}")
             return data["result"]
+        except requests.HTTPError as e:
+            last_error = e
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status is not None and 400 <= status < 500:
+                break  # Do not retry permanent client errors.
+            if attempt < max_attempts - 1:
+                time.sleep(min(1.5 * (attempt + 1), 8))
+        except (requests.Timeout, requests.ConnectionError) as e:
+            last_error = e
+            if attempt < max_attempts - 1:
+                time.sleep(min(1.5 * (attempt + 1), 8))
         except Exception as e:
             last_error = e
-            if attempt < attempts - 1:
-                time.sleep(min(1.2 * (attempt + 1), 8))
+            if attempt < max_attempts - 1:
+                time.sleep(min(1.5 * (attempt + 1), 8))
 
     error_type = type(last_error).__name__ if last_error is not None else "UnknownError"
     response = getattr(last_error, "response", None)
@@ -48,7 +66,7 @@ def api_get(method, params):
             response_text = "[response body unavailable]"
     detail = str(last_error) if last_error is not None else "No exception object was captured"
     raise RuntimeError(
-        f"Deribit API request failed ({method}); attempts={attempts}; "
+        f"Deribit API request failed ({method}); attempts={attempts_used}; "
         f"error_type={error_type}; http_status={status}; "
         f"message={detail}; response_body={response_text or '[empty or unavailable]'}"
     )
@@ -58,7 +76,7 @@ def classify_ticker_error(error):
     response = getattr(error, "response", None)
     status = getattr(response, "status_code", None)
     message = str(error)
-    status_match = re.search(r"http_status=(\\d+)", message)
+    status_match = re.search(r"http_status=(\d+)", message)
     if status is None and status_match:
         status = int(status_match.group(1))
 
@@ -146,7 +164,7 @@ def load_market(max_contracts, expiry_days, band_pct):
 
     rows, errors = [], []
     # Keep concurrency deliberately low to reduce 429 risk.
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {pool.submit(fetch_ticker, n): n for n in names}
         for future in as_completed(futures):
             name = futures[future]
