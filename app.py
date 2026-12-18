@@ -23,6 +23,7 @@ def api_get(method, params):
             r = requests.get(url, params=params, timeout=20,
                              headers={"User-Agent": "BTC-Options-Intelligence/1.0"})
             if r.status_code == 429:
+                last_error = requests.HTTPError("HTTP 429 Too Many Requests", response=r)
                 time.sleep(min(2 ** attempt, 15))
                 continue
             r.raise_for_status()
@@ -34,6 +35,31 @@ def api_get(method, params):
             last_error = e
             time.sleep(min(1.2 * (attempt + 1), 8))
     raise RuntimeError(f"Deribit API request failed ({method}): {last_error}")
+
+def classify_ticker_error(error):
+    """Return a stable category and HTTP status for a failed ticker request."""
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+
+    if status == 403:
+        category = "HTTP 403 - Forbidden"
+    elif status == 429:
+        category = "HTTP 429 - Rate limited"
+    elif status is not None:
+        category = f"HTTP {status} - API response"
+    elif isinstance(error, requests.exceptions.Timeout):
+        category = "Network - Timeout"
+    elif isinstance(error, requests.exceptions.ConnectionError):
+        category = "Network - Connection error"
+    elif isinstance(error, requests.exceptions.RequestException):
+        category = "Network - Request error"
+    elif isinstance(error, RuntimeError):
+        category = "Deribit API - Application error"
+    else:
+        category = "Other - Unexpected error"
+
+    return category, status
+
 
 def fetch_ticker(name):
     result = api_get("public/ticker", {"instrument_name": name})
@@ -101,7 +127,13 @@ def load_market(max_contracts, expiry_days, band_pct):
             try:
                 rows.append(future.result())
             except Exception as e:
-                errors.append({"instrument_name": name, "error": str(e)})
+                error_category, http_status = classify_ticker_error(e)
+                errors.append({
+                    "instrument_name": name,
+                    "error_category": error_category,
+                    "http_status": http_status,
+                    "error": str(e)
+                })
 
     tickers = pd.DataFrame(rows)
     if tickers.empty:
@@ -269,7 +301,10 @@ with tab4:
     })
     st.dataframe(quality, use_container_width=True, hide_index=True)
     if not errors.empty:
-        st.warning("Some ticker requests failed.")
+        st.warning("Some ticker requests failed. Categories below distinguish access/rate-limit responses from network failures.")
+        error_counts = (errors["error_category"].value_counts()
+                        .rename_axis("Error category").reset_index(name="Count"))
+        st.dataframe(error_counts, use_container_width=True, hide_index=True)
         st.dataframe(errors.head(50), use_container_width=True, hide_index=True)
     st.subheader("Export")
     st.download_button("Download analysed contracts (CSV)",
