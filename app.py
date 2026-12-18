@@ -53,7 +53,7 @@ def fetch_ticker(name):
 @st.cache_data(ttl=60, show_spinner=False)
 def load_market(max_contracts, expiry_days, band_pct):
     instruments = api_get("public/get_instruments",
-                           {"currency": "BTC", "kind": "option", "expired": False})
+                           {"currency": "BTC", "kind": "option", "expired": "false"})
     summaries = api_get("public/get_book_summary_by_currency",
                         {"currency": "BTC", "kind": "option"})
     inst = pd.DataFrame(instruments)
