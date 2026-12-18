@@ -187,7 +187,7 @@ snapshot_end = valid["timestamp_utc"].max()
 
 c1,c2,c3,c4 = st.columns(4)
 c1.metric("BTC reference", f"${spot:,.0f}")
-c2.metric("Gross GEX", f"{gross_gex/1e6:,.2f}M")
+c2.metric("Gross GEX (USD / 1% move, est.)", f"${gross_gex/1e6:,.2f}M")
 c3.metric("Put / Call OI", f"{pc:.3f}" if np.isfinite(pc) else "N/A")
 c4.metric("Ticker coverage", f"{coverage:.1f}%")
 
