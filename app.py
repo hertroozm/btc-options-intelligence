@@ -119,12 +119,12 @@ def load_market(max_contracts, expiry_days, band_pct):
     out["iv"] = out["iv"].fillna(pd.to_numeric(out["mark_iv"], errors="coerce"))
     out["option_type"] = out["instrument_name"].str[-1]
     out["expiry"] = out["instrument_name"].str.extract(r"BTC-(\d{1,2}[A-Z]{3}\d{2})-")
-    # Deribit BTC inverse options have a contract_size of 1 BTC.
-    # Keep the multiplier explicit in the exposure calculation.
+    # Deribit BTC inverse-option OI is expressed in BTC (underlying units).
+    # Do not multiply by contract_size again: that would double-count size.
+    # contract_size is retained as an instrument-specification quality check.
     out["contract_size"] = pd.to_numeric(out["contract_size"], errors="coerce")
     out["gex_1pct_usd"] = (
-        out["gamma"] * out["oi"] * out["contract_size"] *
-        (out["spot"] ** 2) * 0.01
+        out["gamma"] * out["oi"] * (out["spot"] ** 2) * 0.01
     )
     out["timestamp_utc"] = pd.to_datetime(out["timestamp"], unit="ms", utc=True)
     valid = out[
@@ -194,6 +194,7 @@ c4.metric("Ticker coverage", f"{coverage:.1f}%")
 st.caption(f"Snapshot UTC: {snapshot_start:%Y-%m-%d %H:%M:%S} → {snapshot_end:%H:%M:%S} · "
            f"Selected: {n_selected} · Successful tickers: {n_ticker_success} · "
            f"Valid GEX contracts: {len(valid)} · Active instruments: {n_inst}")
+st.info("Important: Deribit public open-interest data is delayed by approximately 8 hours; ticker timestamps do not represent OI freshness.")
 
 gex_strike = valid.pivot_table(index="strike", columns="option_type",
                                values="gex_1pct_usd", aggfunc="sum", fill_value=0)
@@ -262,9 +263,9 @@ with tab4:
         "Metric":["Active instruments","Market summary records","Selected contracts",
                   "Successful ticker records","Ticker errors","Ticker coverage",
                   "Contracts with positive OI, Gamma and contract size",
-                  "Contracts missing contract size","Snapshot start UTC","Snapshot end UTC"],
+                  "Contracts missing contract size","Open-interest data delay","Snapshot start UTC","Snapshot end UTC"],
         "Value":[n_inst,n_summ,n_selected,n_ticker_success,len(errors),f"{coverage:.1f}%",
-                 len(valid),int(raw["contract_size"].isna().sum()),
+                 len(valid),int(raw["contract_size"].isna().sum()),"Approximately 8 hours",
                  str(snapshot_start),str(snapshot_end)]
     })
     st.dataframe(quality, use_container_width=True, hide_index=True)
@@ -282,10 +283,11 @@ with tab4:
 st.divider()
 st.subheader("Interpretation guardrails")
 st.warning("""
-Gross GEX is an estimate based on Gamma × OI × contract_size × Spot² × 1%.
-For Deribit BTC inverse options, contract_size is 1 BTC. The displayed
-estimate is USD exposure for a 1% underlying move. It does not identify
-whether dealers are net long or short gamma. Put/Call OI
+Gross GEX is an estimate based on Gamma × OI(BTC) × Spot² × 1%.
+Deribit BTC inverse-option OI is expressed in BTC; contract_size is retained
+as instrument metadata and is not multiplied again. The displayed estimate
+is USD exposure for a 1% underlying move. It does not identify whether
+dealers are net long or short gamma. Deribit's public OI is delayed by 8 hours. Put/Call OI
 does not independently establish market direction. This dashboard analyses a
 selected contract subset; it is not necessarily the full options chain.
 No calibrated bullish/bearish/neutral probabilities are produced in this version.
